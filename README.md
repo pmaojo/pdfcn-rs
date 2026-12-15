@@ -149,9 +149,11 @@ Both are demonstrated in `examples/catalog.haml`.
 Straight from a phone, a photo is 3-5 MB, carries EXIF (often **GPS
 coordinates**) and is rotated by an EXIF flag instead of in its pixels.
 pdfcn already handles the rendering side: it applies EXIF orientation,
-center-crops `object-fit:cover` boxes, downsamples to ~3x the box size
-(Lanczos3, 4096 px cap) and re-encodes, which drops EXIF/GPS/ICC from the
-PDF. The embedded-image budget defaults to 64 MB of *decoded* pixels (set
+center-crops `object-fit:cover` boxes, downsamples over-resolved images
+to ~3x the box size (~300 dpi, 4096 px cap) by default and re-encodes,
+which drops EXIF/GPS/ICC from the PDF. An opaque photographic PNG is
+re-encoded as JPEG when that is much smaller. Pass `--no-shrink-images`
+(CLI) or `shrink_images: false` to embed sources at their own resolution. The embedded-image budget defaults to 64 MB of *decoded* pixels (set
 `--image-max-size` to change it).
 
 To keep the repository small and builds fast, prepare originals once:

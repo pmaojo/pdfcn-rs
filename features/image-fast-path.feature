@@ -36,14 +36,15 @@ Feature: Image fast path — photos reach the PDF without being re-encoded
     Then the result is "not a JPEG this pass handles", never a crash
 
   @covers(pdfcn-core/src/assets.rs)
-  Scenario: Embedding photos at their own resolution unless asked to shrink
+  Scenario: Normalizing over-resolved photos by default
     Given a photo far larger than its layout box can print
     When it is rendered with default options
-    Then it is embedded at its own resolution, untouched
+    Then it is downscaled to ~300dpi of its box before embedding
+    And with shrinking explicitly off it keeps its own resolution
 
   @covers(pdfcn-core/src/assets.rs)
   Scenario: Deciding whether to shrink from the header alone
-    Given shrinking is requested and a photo less than twice the resolution its box can use
+    Given a photo less than twice the resolution its box can use
     When the asset pass runs
     Then the photo is neither decoded nor re-encoded
     And a photo at least twice over is shrunk by area averaging to ~300dpi of its box
