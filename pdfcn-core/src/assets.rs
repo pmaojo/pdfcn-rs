@@ -18,12 +18,13 @@
 //!    engine's "scale to fill" then produces exactly what a browser would
 //!    show. The `<img src>` is rewritten to the cropped variant, leaving
 //!    the original bytes untouched for any other reference.
-//! 3. **Resolution normalization** (opt-in, `RenderOptions::shrink_images`;
-//!    `pdfcn images` is the tool for preparing photos) — a source image far larger than its
+//! 3. **Resolution normalization** (on by default,
+//!    `RenderOptions::shrink_images`) — a source image far larger than its
 //!    layout box can ever paint is dead weight in the output PDF (and in
 //!    layout time). Any image whose box is known in px is downscaled to
 //!    ~300dpi of that box (3x, see `MAX_PRINT_SCALE`); any image is capped
-//!    at `MAX_IMAGE_DIMENSION_PX` on a side. Shrink-only, format-preserving.
+//!    at `MAX_IMAGE_DIMENSION_PX` on a side. Shrink-only; an opaque
+//!    photographic PNG is re-encoded as JPEG when that is much smaller.
 //!
 //! Like `img_srcs`, the scanner relies on our own `maud` output being
 //! well-formed: double-quoted attributes, no `<`/`>` inside values.
@@ -99,6 +100,22 @@ fn prepared(
         work()
     }
 }
+
+/// Estimated decoded bytes one image job may hold (source pixels, the
+/// resized copy and encoder scratch). The parallel passes run jobs in
+/// batches whose combined estimate stays under
+/// [`IMAGE_WORK_BUDGET_BYTES`], so twenty phone photos cannot all be
+/// decoded at once just because the machine has many threads.
+fn image_work_weight(bytes: &[u8]) -> u64 {
+    let pixels = oriented_dimensions(bytes)
+        .map(|(w, h)| u64::from(w) * u64::from(h))
+        .unwrap_or(0);
+    pixels.saturating_mul(5).saturating_add(bytes.len() as u64)
+}
+
+/// Cap on the combined estimated decoded bytes of concurrently running
+/// image jobs (~192 MiB: two 12-megapixel photos at once, not twenty).
+const IMAGE_WORK_BUDGET_BYTES: u64 = 192 * 1024 * 1024;
 
 /// One `<img ...>` occurrence: the tag's span and its attribute text.
 pub(crate) struct ImgTag {
@@ -515,9 +532,16 @@ fn apply_cover_crops(html: &str, images: &mut Images<'_>) -> String {
             jobs.push((key.as_str(), &**bytes, *aspect));
         }
     }
-    let crops = crate::parallel::map(&jobs, |(_, bytes, aspect)| {
-        center_crop_to_aspect(bytes, *aspect)
-    });
+    let weights: Vec<u64> = jobs
+        .iter()
+        .map(|(_, bytes, _)| image_work_weight(bytes))
+        .collect();
+    let crops = crate::parallel::map_weighted(
+        &jobs,
+        &weights,
+        IMAGE_WORK_BUDGET_BYTES,
+        |(_, bytes, aspect)| center_crop_to_aspect(bytes, *aspect),
+    );
     let cropped: BTreeMap<String, Vec<u8>> = jobs
         .iter()
         .zip(crops)
@@ -592,7 +616,14 @@ fn apply_exif_orientation(html: &str, images: &mut Images<'_>) {
         })
         .collect();
     // Independent per photo: on several threads, recorded in `src` order.
-    let upright = crate::parallel::map(&jobs, |(_, bytes)| upright(bytes));
+    let weights: Vec<u64> = jobs
+        .iter()
+        .map(|(_, bytes)| image_work_weight(bytes))
+        .collect();
+    let upright =
+        crate::parallel::map_weighted(&jobs, &weights, IMAGE_WORK_BUDGET_BYTES, |(_, bytes)| {
+            upright(bytes)
+        });
     let rotated: Vec<(String, Vec<u8>)> = jobs
         .into_iter()
         .zip(upright)
@@ -611,14 +642,7 @@ fn upright(bytes: &[u8]) -> Option<Vec<u8>> {
     }
     prepared("upright", (), bytes, || {
         let img = decode_oriented(bytes)?;
-        let mut out = Vec::new();
-        if bytes.starts_with(&[0xFF, 0xD8]) {
-            encode_jpeg(&img, &mut out)?;
-        } else {
-            img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
-                .ok()?;
-        }
-        Some(out)
+        encode_best(&img, bytes)
     })
 }
 
@@ -655,15 +679,7 @@ fn center_crop_to_aspect(bytes: &[u8], aspect: f64) -> Option<Vec<u8>> {
         let x = (iw - cw) / 2;
         let y = (ih - ch) / 2;
         let cropped = img.crop_imm(x, y, cw, ch);
-        let mut out = Vec::new();
-        if bytes.starts_with(&[0xFF, 0xD8]) {
-            encode_jpeg(&cropped, &mut out)?;
-        } else {
-            cropped
-                .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
-                .ok()?;
-        }
-        Some(out)
+        encode_best(&cropped, bytes)
     })
 }
 
@@ -735,9 +751,16 @@ fn normalize_resolutions(html: &str, images: &mut Images<'_>, page: Option<PageB
         })
         .collect();
     // Independent per image: on several threads, recorded in `src` order.
-    let shrunk = crate::parallel::map(&jobs, |(_, limit, bytes)| {
-        downscale_to_limits(bytes, limit.w, limit.h, limit.cover, page)
-    });
+    let weights: Vec<u64> = jobs
+        .iter()
+        .map(|(_, _, bytes)| image_work_weight(bytes))
+        .collect();
+    let shrunk = crate::parallel::map_weighted(
+        &jobs,
+        &weights,
+        IMAGE_WORK_BUDGET_BYTES,
+        |(_, limit, bytes)| downscale_to_limits(bytes, limit.w, limit.h, limit.cover, page),
+    );
     let replacements: Vec<(String, Vec<u8>)> = jobs
         .into_iter()
         .zip(shrunk)
@@ -821,7 +844,23 @@ fn downscale_to_limits(
     let cap = MAX_IMAGE_DIMENSION_PX as f64;
     max_scale = max_scale.min(cap / iw as f64).min(cap / ih as f64);
     if !max_scale.is_finite() || max_scale >= 1.0 {
-        return None;
+        // No shrink needed, but a dense photographic PNG is still dead
+        // weight at any resolution: convert it when JPEG is much smaller.
+        // The header alone decides whether it is worth a decode.
+        let pixels = u64::from(iw) * u64::from(ih);
+        if bytes.starts_with(&[0xFF, 0xD8]) || pixels < 100_000 || (bytes.len() as u64) < pixels / 2
+        {
+            return None;
+        }
+        return prepared("png-photo-to-jpeg", (iw, ih), bytes, || {
+            let img = decode_oriented(bytes)?;
+            if !is_opaque(&img) {
+                return None;
+            }
+            let mut jpeg = Vec::new();
+            encode_jpeg(&img, &mut jpeg)?;
+            ((jpeg.len() as u64) * 2 < bytes.len() as u64).then_some(jpeg)
+        });
     }
     let nw = (((iw as f64) * max_scale).round() as u32).max(1);
     let nh = (((ih as f64) * max_scale).round() as u32).max(1);
@@ -830,16 +869,52 @@ fn downscale_to_limits(
         // Area averaging: at a 2x-or-more reduction it is as sharp as Lanczos3
         // and a fraction of its cost (Lanczos3 was half of an image-heavy render).
         let resized = img.thumbnail_exact(nw, nh);
-        let mut out = Vec::new();
-        if bytes.starts_with(&[0xFF, 0xD8]) {
-            encode_jpeg(&resized, &mut out)?;
-        } else {
-            resized
-                .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
-                .ok()?;
-        }
-        Some(out)
+        encode_best(&resized, bytes)
     })
+}
+
+/// Re-encodes `img` (decoded from `source`) in the smaller sensible
+/// format: a JPEG source stays JPEG; an opaque photographic PNG becomes
+/// JPEG when that saves at least 30% over PNG (a phone photo saved as PNG
+/// is several times the PDF weight for no visible gain); anything with
+/// real transparency, and flat graphics where PNG already wins, stays PNG.
+fn encode_best(img: &image::DynamicImage, source: &[u8]) -> Option<Vec<u8>> {
+    if source.starts_with(&[0xFF, 0xD8]) {
+        let mut out = Vec::new();
+        encode_jpeg(img, &mut out)?;
+        return Some(out);
+    }
+    let pixels = u64::from(img.width()) * u64::from(img.height());
+    // A dense source PNG is photographic: go straight to JPEG without
+    // paying a PNG encode just to compare. Flat art compresses to a
+    // fraction of a byte per pixel as PNG and JPEG would only add
+    // artifacts, so it never reaches this branch.
+    if pixels >= 25_000 && (source.len() as u64) > pixels / 3 && is_opaque(img) {
+        let mut jpeg = Vec::new();
+        encode_jpeg(img, &mut jpeg)?;
+        return Some(jpeg);
+    }
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .ok()?;
+    if pixels < 25_000 || (png.len() as u64) < pixels / 4 || !is_opaque(img) {
+        return Some(png);
+    }
+    let mut jpeg = Vec::new();
+    encode_jpeg(img, &mut jpeg)?;
+    if (jpeg.len() as u64) * 10 < (png.len() as u64) * 7 {
+        Some(jpeg)
+    } else {
+        Some(png)
+    }
+}
+
+/// Whether every pixel is fully opaque (JPEG has no alpha to keep).
+fn is_opaque(img: &image::DynamicImage) -> bool {
+    if !img.color().has_alpha() {
+        return true;
+    }
+    img.to_rgba8().pixels().all(|p| p[3] == 255)
 }
 
 /// JPEG quality for every photo this module re-encodes. High enough that the
@@ -1176,8 +1251,7 @@ mod tests {
         assert_eq!(decoded.height(), 2800);
     }
 
-    /// Shrinking is opt-in: the render path embeds a source at its own
-    /// resolution unless asked (`pdfcn images` prepares photos beforehand).
+    /// With shrinking explicitly off, a source keeps its own resolution.
     #[test]
     fn without_shrink_an_oversized_source_keeps_its_resolution() {
         let src = "photo.png";
@@ -1262,6 +1336,46 @@ mod tests {
         assert!(shrunk.starts_with(&[0xFF, 0xD8]), "must stay JPEG");
         let decoded = image::load_from_memory(shrunk).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (300, 150));
+    }
+
+    /// A noisy (photographic) opaque PNG shrinks to JPEG, not to a
+    /// still-heavy PNG; a flat PNG stays PNG.
+    #[test]
+    fn a_photographic_png_becomes_jpeg_and_a_flat_png_stays_png() {
+        let noisy = image::RgbImage::from_fn(1200, 900, |x, y| {
+            let mut n = x.wrapping_mul(2654435761) ^ y.wrapping_mul(2246822519);
+            n ^= n >> 15;
+            n = n.wrapping_mul(3266489917);
+            n ^= n >> 13;
+            image::Rgb([
+                (n & 255) as u8,
+                ((n >> 8) & 255) as u8,
+                ((n >> 16) & 255) as u8,
+            ])
+        });
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(noisy)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let src = "photo.png";
+        let mut images = BTreeMap::from([(src.to_string(), png.clone())]);
+        let html = format!(r#"<img src="{src}" style="width:100px;height:75px">"#);
+        prepare_assets(&html, &mut images);
+        assert!(
+            images[src].starts_with(&[0xFF, 0xD8]),
+            "photo PNG must become JPEG: src {} out {} magic {:02x?}",
+            png.len(),
+            images[src].len(),
+            &images[src][..4]
+        );
+        assert!(images[src].len() * 4 < png.len());
+        // Flat art: PNG wins and is kept.
+        let mut images = BTreeMap::from([(src.to_string(), png_bytes(1200, 900, [200, 30, 30]))]);
+        prepare_assets(&html, &mut images);
+        assert!(
+            images[src].starts_with(&[0x89, b'P', b'N', b'G']),
+            "flat PNG stays PNG"
+        );
     }
 
     #[test]

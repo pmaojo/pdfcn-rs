@@ -46,6 +46,8 @@ pub struct PageOptions {
     pub image_greyscale: Option<bool>,
     /// "auto" | "jpeg" | "lossless" | "raw"
     pub image_format: Option<String>,
+    /// Normalize over-resolved images to ~300dpi of their box (default true)
+    pub shrink_images: Option<bool>,
     /// PDF document title metadata
     pub title: Option<String>,
     /// PDF document author metadata
@@ -128,8 +130,7 @@ fn to_render_options(opts: Option<PageOptions>) -> Result<RenderOptions> {
         show_page_numbers: opts.show_page_numbers.unwrap_or(false),
         skip_first_page: opts.skip_first_page.unwrap_or(false),
         image_optimization,
-        // Photos go in at their own resolution; callers prepare them first.
-        shrink_images: false,
+        shrink_images: opts.shrink_images.unwrap_or(true),
         metadata: DocumentMetadata {
             title: opts.title,
             author: opts.author,

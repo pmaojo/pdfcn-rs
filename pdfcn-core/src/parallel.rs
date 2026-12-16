@@ -86,6 +86,45 @@ pub(crate) fn map_with<T: Sync, R: Send>(
     })
 }
 
+/// Groups consecutive items so each group's total weight stays within
+/// `budget` (a single item heavier than the budget forms its own group).
+/// Weights are estimated decoded bytes, so this bounds how much pixel
+/// memory the parallel image passes can hold at once regardless of how
+/// many threads the machine offers.
+pub(crate) fn batches(weights: &[u64], budget: u64) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut total = 0u64;
+    for (i, w) in weights.iter().enumerate() {
+        if i > start && total.saturating_add(*w) > budget {
+            out.push(start..i);
+            start = i;
+            total = 0;
+        }
+        total = total.saturating_add(*w);
+    }
+    if start < weights.len() {
+        out.push(start..weights.len());
+    }
+    out
+}
+
+/// [`map`], but never runs items whose combined estimated weight exceeds
+/// `budget` at the same time. Order is preserved exactly as in [`map`].
+pub(crate) fn map_weighted<T: Sync, R: Send>(
+    items: &[T],
+    weights: &[u64],
+    budget: u64,
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    debug_assert_eq!(items.len(), weights.len());
+    let mut out = Vec::with_capacity(items.len());
+    for range in batches(weights, budget) {
+        out.extend(map(&items[range], &f));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,6 +164,16 @@ mod tests {
         let nested = with_threads(2, || with_threads(1, || 7) + with_threads(0, || 1));
         assert_eq!(nested, 8);
         assert_eq!(OVERRIDE.with(Cell::get), None);
+    }
+
+    #[test]
+    fn weighted_batches_bound_the_combined_weight() {
+        assert_eq!(batches(&[10, 10, 10], 25), vec![0..2, 2..3]);
+        assert_eq!(batches(&[100, 1, 1], 25), vec![0..1, 1..3]);
+        assert!(batches(&[], 25).is_empty());
+        let items = [1, 2, 3, 4];
+        let out = map_weighted(&items, &[10, 10, 10, 10], 25, |n| n * 2);
+        assert_eq!(out, vec![2, 4, 6, 8]);
     }
 
     #[test]

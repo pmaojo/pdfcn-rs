@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 /// this struct existed -- a light-themed A4 document with no header/
 /// footer/page-numbers and no metadata -- so introducing it changes no
 /// existing output.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RenderOptions {
     pub page: PageConfig,
     pub theme: Theme,
@@ -59,9 +59,10 @@ pub struct RenderOptions {
     /// tunable rather than what turns it on.
     pub image_optimization: Option<ImageOptimization>,
     /// Downscale each image to ~300dpi of its layout box (and 4096px a side)
-    /// before embedding it, when it carries at least twice that. Off by
-    /// default: an image goes in at its own resolution, a JPEG byte for byte,
-    /// and preparing photos once is `pdfcn images`' job, not every render's.
+    /// before embedding it, when it carries at least twice that. On by
+    /// default: a photo far larger than its box is dead weight in the PDF,
+    /// and callers should not need to prepare every upload first. Set it to
+    /// false to embed sources at their own resolution (a JPEG byte for byte).
     pub shrink_images: bool,
     pub metadata: DocumentMetadata,
     /// The side channel for the Wave 1 vector substrate: `id -> SVG source`
@@ -78,6 +79,23 @@ pub struct RenderOptions {
     /// this channel: their payloads are small, self-describing specs encoded
     /// in the src itself, so they stay stateless.
     pub svg_assets: BTreeMap<String, String>,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self {
+            page: PageConfig::default(),
+            theme: Theme::light(),
+            header_text: None,
+            footer_text: None,
+            show_page_numbers: false,
+            skip_first_page: false,
+            image_optimization: None,
+            shrink_images: true,
+            metadata: DocumentMetadata::default(),
+            svg_assets: BTreeMap::new(),
+        }
+    }
 }
 
 impl RenderOptions {
@@ -175,6 +193,7 @@ mod tests {
         assert!(!options.show_page_numbers);
         assert!(!options.skip_first_page);
         assert!(options.image_optimization.is_none());
+        assert!(options.shrink_images);
     }
 
     #[test]
